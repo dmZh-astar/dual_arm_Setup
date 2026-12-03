@@ -128,3 +128,26 @@ def multi_phase_planning(
     print(f"Planning succeeded: {positions.shape[0]} waypoints, "
           f"{positions.shape[0] * dt:.2f}s at dt={dt:.4f}s")
     return positions, velocities, dt
+
+
+
+def joint_path_length(joint_names: List[str], positions: np.ndarray) -> Dict[str, float]:
+    """Joint path length (Jlen) per arm in radians.
+
+    Jlen is the sum over the arm's joints of the total absolute angle change,
+    ``sum_j sum_k |q[k+1, j] - q[k, j]|``. Joints are grouped by their name prefix
+    (``left_`` / ``right_``).
+
+    Args:
+        joint_names: Joint name of each column of *positions*.
+        positions: Joint positions, shape ``(n_waypoints, dof)``.
+
+    Returns:
+        ``{arm: jlen_rad}``, e.g. ``{"left": 0.0, "right": 1.445}``.
+    """
+    travel = np.abs(np.diff(np.asarray(positions), axis=0)).sum(axis=0)
+    jlen: Dict[str, float] = {}
+    for name, value in zip(joint_names, travel):
+        arm = name.split("_")[0]
+        jlen[arm] = jlen.get(arm, 0.0) + float(value)
+    return jlen

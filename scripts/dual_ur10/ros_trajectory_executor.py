@@ -55,6 +55,11 @@ class CuRoboPlanner(Node):
     def _on_joint_state(self, msg: RosJointState) -> None:
         self._latest_positions.update(zip(msg.name, msg.position))
 
+    @property
+    def latest_positions(self) -> Dict[str, float]:
+        """Snapshot of the latest position of every joint seen on ``/joint_states``."""
+        return dict(self._latest_positions)
+
     def wait_for_joint_positions(
         self, joint_names: List[str], timeout_sec: float = _JOINT_STATE_TIMEOUT_SEC
     ) -> Optional[Dict[str, float]]:
