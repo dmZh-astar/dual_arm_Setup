@@ -53,11 +53,9 @@ from dual_arm_planning import (
     joint_path_length,
     multi_phase_planning,
 )
+from planner_topics import GOAL_TOPIC, OBSTACLE_TOPIC, STATUS_TOPIC, goal_tag
 from ros_trajectory_executor import ARM_CONTROLLERS, JOINT_STATE_TOPIC, CuRoboPlanner
 
-GOAL_TOPIC: str = "/curobo_planner/goal_poses"
-STATUS_TOPIC: str = "/curobo_planner/status"
-OBSTACLE_TOPIC: str = "/curobo_planner/collision_object"
 # Collision storage is allocated once, before warmup; at most this many boxes at a time.
 MAX_BOXES: int = 10
 # cuRobo plans in the robot config's base_link frame ("world" for dual_arm.yml).
@@ -65,11 +63,6 @@ _PLANNING_FRAME: str = "world"
 # Viser colours (RGB 0-255): TCP path per tool frame, and obstacles (RGBA).
 _PATH_COLORS: Dict[str, tuple] = {"left_tcp": (40, 120, 255), "right_tcp": (255, 80, 40)}
 _BOX_COLOR = (200, 60, 60, 160)
-
-
-def goal_tag(msg: Union[PoseArray, CollisionObject]) -> str:
-    """Identify a request by its header stamp, e.g. ``[1700000000.000000123]``."""
-    return f"[{msg.header.stamp.sec}.{msg.header.stamp.nanosec:09d}]"
 
 
 def pose_array_to_goals(msg: PoseArray, tool_frames: List[str]) -> List[Dict[str, List[float]]]:

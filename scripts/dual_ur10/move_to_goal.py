@@ -17,12 +17,17 @@ box obstacles.
     python move_to_goal.py --x -0.3 --y -0.65 --no-set-transition --auto-execute
 """
 import argparse
+import importlib.util
 import math
+import os
 import sys
 import time
-from typing import List, Optional, Union
+import xml.etree.ElementTree as ET
+from typing import Dict, List, Optional, Union
 
+import numpy as np
 import rclpy
+import yaml
 from geometry_msgs.msg import Pose, PoseArray
 from moveit_msgs.msg import CollisionObject
 from rclpy.node import Node
@@ -30,7 +35,7 @@ from sensor_msgs.msg import JointState as RosJointState
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
-from planner_server import GOAL_TOPIC, STATUS_TOPIC, goal_tag
+from planner_topics import GOAL_TOPIC, STATUS_TOPIC, goal_tag
 from ros_trajectory_executor import ARM_CONTROLLERS, JOINT_STATE_TOPIC
 
 # Tool frames in the order the server expects (planner.tool_frames for dual_arm.yml).
@@ -116,27 +121,91 @@ def publish_and_wait(
     return final[0] if final else None
 
 
+def robot_urdf_path(robot_file: str) -> str:
+    """Return the URDF of a cuRobo robot config, resolved the way cuRobo does.
+
+    A relative *robot_file* is looked up in cuRobo's ``content/configs/robot`` and a relative
+    ``urdf_path`` in ``content/assets``. cuRobo itself is not imported (it loads torch).
+    """
+    content = os.path.join(importlib.util.find_spec("curobo").submodule_search_locations[0],
+                           "content")
+    config_file = os.path.join(content, "configs", "robot", robot_file)  # absolute path wins
+    with open(config_file) as f:
+        config = yaml.safe_load(f)
+    urdf = config.get("robot_cfg", config)["kinematics"]["urdf_path"]
+    return os.path.join(content, "assets", urdf)
+
+
+def _origin_matrix(xyz: List[float], rpy: List[float]) -> np.ndarray:
+    """4x4 transform of a URDF ``<origin>``: translation *xyz*, then fixed-axis roll-pitch-yaw."""
+    (cr, cp, cy), (sr, sp, sy) = np.cos(rpy), np.sin(rpy)
+    t = np.eye(4)
+    t[:3, :3] = [
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ]
+    t[:3, 3] = xyz
+    return t
+
+
+def _axis_rotation(axis: np.ndarray, angle: float) -> np.ndarray:
+    """4x4 rotation of *angle* (rad) about the unit *axis* (Rodrigues)."""
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    t = np.eye(4)
+    t[:3, :3] = np.eye(3) + math.sin(angle) * k + (1 - math.cos(angle)) * (k @ k)
+    return t
+
+
+def _matrix_to_quaternion(r: np.ndarray) -> List[float]:
+    """Convert a 3x3 rotation matrix to ``[qw, qx, qy, qz]``."""
+    w = math.sqrt(max(0.0, 1 + r[0, 0] + r[1, 1] + r[2, 2])) / 2
+    x = math.copysign(math.sqrt(max(0.0, 1 + r[0, 0] - r[1, 1] - r[2, 2])) / 2, r[2, 1] - r[1, 2])
+    y = math.copysign(math.sqrt(max(0.0, 1 - r[0, 0] + r[1, 1] - r[2, 2])) / 2, r[0, 2] - r[2, 0])
+    z = math.copysign(math.sqrt(max(0.0, 1 - r[0, 0] - r[1, 1] + r[2, 2])) / 2, r[1, 0] - r[0, 1])
+    return [w, x, y, z]
+
+
+def urdf_link_pose(urdf_file: str, link: str, joints: Dict[str, float]) -> List[float]:
+    """FK on the URDF: ``[x, y, z, qw, qx, qy, qz]`` of *link* in the URDF root link.
+
+    Walks the joint chain from *link* up to the root. Every revolute/continuous joint on the
+    chain must be in *joints* (rad); fixed joints use their origin only.
+    """
+    # Top-level <joint> only: <transmission> blocks also contain <joint> tags.
+    root = ET.parse(urdf_file).getroot()
+    parent_joint = {j.find("child").get("link"): j for j in root.findall("joint")}
+    if link not in parent_joint:
+        raise SystemExit(f"{urdf_file} has no joint leading to link {link}")
+    pose = np.eye(4)
+    while link in parent_joint:
+        joint = parent_joint[link]
+        origin = joint.find("origin")
+        xyz = [0.0, 0.0, 0.0] if origin is None else [float(v) for v in origin.get("xyz", "0 0 0").split()]
+        rpy = [0.0, 0.0, 0.0] if origin is None else [float(v) for v in origin.get("rpy", "0 0 0").split()]
+        step = _origin_matrix(xyz, rpy)
+        kind, name = joint.get("type"), joint.get("name")
+        if kind in ("revolute", "continuous"):
+            if name not in joints:
+                raise SystemExit(f"no value given for joint {name} on the chain to the link")
+            axis_el = joint.find("axis")
+            axis = np.array([float(v) for v in (axis_el.get("xyz") if axis_el is not None else "1 0 0").split()])
+            step = step @ _axis_rotation(axis / np.linalg.norm(axis), joints[name])
+        elif kind != "fixed":
+            raise SystemExit(f"joint {name} has unsupported type {kind}")
+        pose = step @ pose
+        link = joint.find("parent").get("link")
+    return pose[:3, 3].tolist() + _matrix_to_quaternion(pose[:3, :3])
+
+
 def qnear_orientation(robot_file: str, right_joints: List[float]) -> List[float]:
     """Return the right_tcp quaternion ``[qw, qx, qy, qz]`` in right_base at *right_joints*.
 
-    Runs cuRobo FK on the robot model. Other joints keep their default values; they do not
-    affect right_tcp. *right_joints* follow ``ARM_CONTROLLERS["right_arm_controller"]``.
+    FK on the robot's URDF with numpy (same model cuRobo loads, no GPU). Only the right arm
+    joints affect right_tcp. *right_joints* follow ``ARM_CONTROLLERS["right_arm_controller"]``.
     """
-    import torch
-    from curobo.kinematics import Kinematics, KinematicsCfg
-    from curobo.types import JointState
-
-    kin = Kinematics(KinematicsCfg.from_robot_yaml_file(robot_file))
-    q = kin.default_joint_state.position.clone().view(1, -1)
-    names = kin.joint_names
-    for name, value in zip(ARM_CONTROLLERS["right_arm_controller"], right_joints):
-        if name not in names:
-            raise SystemExit(f"{robot_file} has no joint named {name}")
-        q[0, names.index(name)] = value
-    state = kin.compute_kinematics(JointState.from_position(q, joint_names=names))
-    pose = state.tool_poses.get_link_pose("right_tcp")
-    world = pose.position.view(-1).tolist() + pose.quaternion.view(-1).tolist()
-    torch.cuda.synchronize()
+    joints = dict(zip(ARM_CONTROLLERS["right_arm_controller"], right_joints))
+    world = urdf_link_pose(robot_urdf_path(robot_file), "right_tcp", joints)
     return world_to_right_base(world)[3:]
 
 
